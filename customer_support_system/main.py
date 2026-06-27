@@ -7,15 +7,30 @@ Tasks  : 1-10 fully implemented
 """
 
 import os, sqlite3, json, re, math
+import sys
 from datetime import datetime
 from typing import TypedDict, Annotated, Optional, List
 import operator
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
 # ─── LangGraph / LangChain ────────────────────────────────────────────────────
-from langgraph.graph import StateGraph, END
-from langchain_groq import ChatGroq
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+try:
+    from langgraph.graph import StateGraph, END
+    from langchain_groq import ChatGroq
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+    LANGCHAIN_AVAILABLE = True
+except ImportError:
+    StateGraph = None
+    END = None
+    ChatGroq = None
+    HumanMessage = None
+    SystemMessage = None
+    RecursiveCharacterTextSplitter = None
+    LANGCHAIN_AVAILABLE = False
 
 # ─── Knowledge base (local file) ─────────────────────────────────────────────
 from knowledge_base import get_all_documents
@@ -23,12 +38,12 @@ from knowledge_base import get_all_documents
 # ══════════════════════════════════════════════════════════════════════════════
 # CONFIGURATION  ← set your Groq key in the GROQ_API_KEY environment variable
 # ══════════════════════════════════════════════════════════════════════════════
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-if not GROQ_API_KEY:
-    raise ValueError("Set the GROQ_API_KEY environment variable before running the app.")
-
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 MODEL_NAME   = "openai/gpt-oss-20b"   # free Groq model
-DB_PATH      = "memory.db"
+DEFAULT_DB_PATH = os.path.join(SCRIPT_DIR, "memory.db")
+DB_PATH = os.environ.get("DB_PATH", DEFAULT_DB_PATH)
+if not os.path.isabs(DB_PATH):
+    DB_PATH = os.path.abspath(os.path.join(SCRIPT_DIR, DB_PATH))
 
 # Requests that MUST have human supervisor approval before responding
 HIGH_RISK_KEYWORDS = [
@@ -57,23 +72,65 @@ class SupportState(TypedDict):
 # ══════════════════════════════════════════════════════════════════════════════
 # LLM HELPER — Groq (100% free)
 # ══════════════════════════════════════════════════════════════════════════════
-def get_llm() -> ChatGroq:
-    return ChatGroq(api_key=GROQ_API_KEY, model_name=MODEL_NAME, temperature=0.3)
+def get_llm():
+    if not GROQ_API_KEY or ChatGroq is None or HumanMessage is None or SystemMessage is None:
+        return None
+    try:
+        return ChatGroq(api_key=GROQ_API_KEY, model_name=MODEL_NAME, temperature=0.3)
+    except Exception as exc:
+        print(f"[LLM] Unable to initialise Groq client: {exc}")
+        return None
+
+
+def _fallback_response(system_prompt: str, user_prompt: str) -> str:
+    """Provide a safe local fallback response when LLM access is unavailable."""
+    text = f"{system_prompt}\n{user_prompt}".lower()
+    if any(keyword in text for keyword in ["refund", "cancel", "subscription"]):
+        return (
+            "I can help with that. Based on ABC Technologies policy, refund and "
+            "cancellation requests require human supervisor review before they are "
+            "finalised. I can help you draft the request or explain the next steps."
+        )
+    if "password" in text:
+        return (
+            "I can help you recover access to your account. Please use the password-reset "
+            "link on the login page, or contact support if you are locked out."
+        )
+    if "crash" in text or "upload" in text:
+        return (
+            "I can help troubleshoot the upload issue. Please check the file size, "
+            "format, and network connection, and try again. If the issue persists, "
+            "our technical support team can assist."
+        )
+    return (
+        "I’m using the built-in fallback response because no Groq API key or LLM "
+        "dependencies are available right now. Configure GROQ_API_KEY to enable live "
+        "LLM responses."
+    )
+
 
 def llm_call(system_prompt: str, user_prompt: str) -> str:
-    """Call Groq LLM and return text response."""
+    """Call Groq LLM and return text response, or use a local fallback."""
     llm = get_llm()
-    response = llm.invoke([
-        SystemMessage(content=system_prompt),
-        HumanMessage(content=user_prompt)
-    ])
-    return response.content.strip()
+    if llm is None:
+        return _fallback_response(system_prompt, user_prompt)
+
+    try:
+        response = llm.invoke([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=user_prompt)
+        ])
+        return response.content.strip()
+    except Exception as exc:
+        print(f"[LLM] Fallback activated: {exc}")
+        return _fallback_response(system_prompt, user_prompt)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TASK 7 — SQLITE MEMORY
 # ══════════════════════════════════════════════════════════════════════════════
 def init_db():
     """Create SQLite database and conversation_history table."""
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS conversation_history (
@@ -439,7 +496,35 @@ def save_result_node(state: SupportState) -> SupportState:
 # ══════════════════════════════════════════════════════════════════════════════
 # TASK 1 — LANGGRAPH WORKFLOW (build + compile)
 # ══════════════════════════════════════════════════════════════════════════════
+class FallbackWorkflow:
+    """Simple in-process workflow used when LangGraph is unavailable."""
+    def invoke(self, state: SupportState) -> SupportState:
+        state = load_memory_node(state)
+        state = classify_intent(state)
+        if state.get("intent") == "Memory":
+            state = memory_recall(state)
+            return save_result_node(state)
+
+        state = rag_retrieval_node(state)
+        if state.get("intent") == "Sales":
+            state = sales_agent(state)
+        elif state.get("intent") == "Technical":
+            state = technical_agent(state)
+        elif state.get("intent") == "Billing":
+            state = billing_agent(state)
+        else:
+            state = account_agent(state)
+
+        if state.get("requires_approval"):
+            state = human_approval(state)
+        state = supervisor_agent(state)
+        return save_result_node(state)
+
+
 def build_graph():
+    if StateGraph is None or END is None:
+        print("[System] LangGraph not available; using built-in fallback workflow")
+        return FallbackWorkflow()
     """
     Workflow:
     load_memory → classify_intent

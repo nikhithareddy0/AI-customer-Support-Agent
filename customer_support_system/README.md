@@ -145,11 +145,7 @@ pip install -r requirements.txt
 ```
 
 ### Step 5 — Set your Groq API key
-Open `main.py` and update line ~30:
-```python
-GROQ_API_KEY = "your_groq_api_key_here"
-```
-Or set as environment variable:
+Set the API key as an environment variable:
 ```bash
 # Windows:
 set GROQ_API_KEY=your_key_here
@@ -157,6 +153,8 @@ set GROQ_API_KEY=your_key_here
 # Mac/Linux:
 export GROQ_API_KEY=your_key_here
 ```
+
+If no API key is available, the app will still run in a built-in fallback mode that demonstrates the workflow locally without calling Groq.
 
 ### Step 6 — Run the system
 ```bash
